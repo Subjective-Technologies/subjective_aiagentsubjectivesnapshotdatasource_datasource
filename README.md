@@ -32,6 +32,22 @@ A streaming v2 node (`supports_streaming()` + `stream()`) is what the ticker its
 - **Redaction.** The conversation becomes `CHANNEL_1`. `assistant` becomes `SELF`, `user` becomes `P1 (human)`, and tool runs become `SELF ran a shell command: …`. URLs, e-mails, IPs, paths, tokens, code blocks and stack traces become markers.
 - **WorkAtom.** Qwen2.5-1.5B-Instruct (local, greedy) writes it. The output is coerced to the exact WorkAtom keys, with `source_type: "chat_snapshot"` and `work_atom_id: chat_<agent_id>_<window_end>_<conversation hash>`. `rankable` is true only when the atom is `work_related`. Invalid output becomes a low-signal atom.
 
+## WorkFootPrint: same path as the WorkTwins desktop
+
+The desktop builds the WorkFootPrint from WorkAtoms, not from the pipeline's WorkEpisode files: `footprint.js` → `footprint-generator.js` → `python -m workfootprint generate` → `submission` → `semantizer-client.js`. This node does the same, headless, for the AI user:
+
+1. **Atom store.** Every WorkAtom is appended to `<agent_home>/atoms.jsonl`, in the shape `normaliseAtom()` gives screen atoms. `agent_home` is `~/.worktwins_ai_agents/<agent_id>`.
+2. **Episodes.** A port of `groupAtomsByContentShift()` builds them. The breaks are the same: idle gap, a work/non-work flip, or disjoint applications. A **conversation change** also breaks, and the gap is **30 min** instead of 8, because snapshots are 10 minutes apart. The episodes are then projected exactly like `episodeForGenerator()`.
+3. **`python -m workfootprint generate`.** This is the worktwins_app generator: WorkStories, capabilities and pinned MiniLM-L6-v2 vectors. Its output goes to `<agent_home>/work_foot_print` (`WORK_FOOT_PRINT_PATH`), and the job input is deleted afterwards.
+4. **`python -m workfootprint submission`.** This builds the upload body, then the file is deleted. Labels are shared only with `share_representative_text`, the same consent switch as the desktop.
+5. **Upload.** The node gets a **Firebase ID token for the AI user** (refresh token, or e-mail/password). It checks `GET /health` (`database`, `schema_version`, `compatibility_id`), then `POST /workfootprints/submit`, and records `last_submitted.json`.
+
+This runs while the stream is idle (caught up), at most every `footprint_interval_minutes` (60), and only when there are new atoms. Upload failures are logged and never stop the snapshots. To force one run, call `run({"action": "footprint"})`.
+
+The semantizer stores the vectors under the token's Firebase uid, so **the AI user's Firebase uid is its WorkTwins user id**. Use that uid as `agent_id`.
+
+The `workfootprint` package lives in the private worktwins_app repo and is not shipped in this public repo. Point `workfootprint_dir` (or the `WORKFOOTPRINT_DIR` env var) at the folder that contains it. In the server bundle, that folder is the bundle root.
+
 ## Limits
 
 - `GET /api/llm/conversation` returns only the **last 80 messages** of a conversation. Catching up far into the past of a very busy conversation can miss messages. `history_truncated: true` marks atoms where that may have happened. A paged devagents endpoint (or reading D1 `messages`) would remove the limit.
@@ -51,10 +67,18 @@ A streaming v2 node (`supports_streaming()` + `stream()`) is what the ticker its
 | `min_messages` / `max_chars` / `max_conversations` | 2 / 6000 / 200 | |
 | `model_id` / `device` / `max_new_tokens` | Qwen/Qwen2.5-1.5B-Instruct / auto / 1400 | |
 | `include_transcript` | false | Turn it on while testing |
+| `agent_home_root` | `~/.worktwins_ai_agents` | Or the `WORKTWINS_AI_AGENTS_HOME` env var |
+| `footprint_enabled` / `footprint_interval_minutes` | true / 60 | |
+| `workfootprint_dir` | bundle root | Folder containing worktwins_app's `workfootprint` package |
+| `semantizer_url` / `semantizer_auth` | `https://semantizer.worktwins.com` / `firebase` | `dev` sends `token:<agent_id>` |
+| `firebase_api_key_env` | `FIREBASE_API_KEY` | Web API key of the `subjectivetechnologies-login` project |
+| `firebase_refresh_token_env` | `WORKTWINS_AGENT_FIREBASE_REFRESH_TOKEN` | Or `firebase_email` + `firebase_password_env` |
+| `share_representative_text` | false | Consent to upload sanitized capability labels |
 
 ## Tests
 
 ```
-python -m pytest tests -q            # 16 tests: fake devagents API, fake Qwen, controllable clock
+python -m pytest tests -q            # 28 tests: fake devagents API, fake Qwen, fake workfootprint CLI,
+                                     # fake Firebase + semantizer, controllable clock
 python tests/run_in_real_runner.py   # the node inside the real pipeline runner, with a local HTTP devagents stand-in
 ```

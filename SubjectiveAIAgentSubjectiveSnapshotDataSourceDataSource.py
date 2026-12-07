@@ -42,6 +42,22 @@ Behaviour
   conversation, so catching up far into the past of a very busy conversation
   can miss messages. ``history_truncated`` is set when that may have happened.
 
+WorkFootPrint (same path as the WorkTwins desktop)
+--------------------------------------------------
+Every WorkAtom is also appended to ``<agent_home>/atoms.jsonl`` in the shape the
+desktop's ``footprint.js`` gives screen atoms. While the stream is idle (caught
+up), at most every ``footprint_interval_minutes``, the node:
+
+1. groups the atoms into episodes by content shift (port of
+   ``groupAtomsByContentShift``; a conversation change is also a boundary),
+2. runs ``python -m workfootprint generate`` (the desktop's generator: WorkStories,
+   capabilities, pinned MiniLM vectors) into ``<agent_home>/work_foot_print``,
+3. runs ``python -m workfootprint submission`` to build the upload body,
+4. gets a Firebase ID token for the AI user, checks the semantizer ``/health``
+   (database, schema, compatibility_id) and ``POST``s ``/workfootprints/submit``.
+The semantizer stores the vectors under the token's Firebase uid, so the AI
+user's Firebase uid is its WorkTwins user id.
+
 devagents API used
 ------------------
     GET {devagents_url}/api/llm/conversations?limit=500
@@ -57,7 +73,10 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -340,6 +359,77 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                 "default": 1400,
                 "min": 64,
             },
+            "agent_home_root": {
+                "type": "text",
+                "label": "AI Users Home",
+                "required": False,
+                "default": "~/.worktwins_ai_agents",
+                "description": "Per AI user: atoms.jsonl and the WorkFootPrint snapshots (work_foot_print/).",
+            },
+            "footprint_enabled": {
+                "type": "bool",
+                "label": "Submit WorkFootPrint",
+                "required": False,
+                "default": True,
+            },
+            "footprint_interval_minutes": {
+                "type": "int",
+                "label": "WorkFootPrint Interval (min)",
+                "required": False,
+                "default": 60,
+                "min": 1,
+            },
+            "workfootprint_dir": {
+                "type": "text",
+                "label": "workfootprint Package Folder",
+                "required": False,
+                "description": "Folder that contains the worktwins_app 'workfootprint' package. Default: the bundle root.",
+            },
+            "semantizer_url": {
+                "type": "url",
+                "label": "Semantizer URL",
+                "required": False,
+                "default": "https://semantizer.worktwins.com",
+            },
+            "semantizer_auth": {
+                "type": "select",
+                "label": "Semantizer Auth",
+                "required": False,
+                "default": "firebase",
+                "options": ["firebase", "dev"],
+                "description": "dev sends 'token:<agent_id>' (semantizer SEMANTIZER_AUTH_MODE=dev only).",
+            },
+            "firebase_api_key_env": {
+                "type": "text",
+                "label": "Firebase API Key Env Var",
+                "required": False,
+                "default": "FIREBASE_API_KEY",
+            },
+            "firebase_refresh_token_env": {
+                "type": "text",
+                "label": "AI User Refresh Token Env Var",
+                "required": False,
+                "default": "WORKTWINS_AGENT_FIREBASE_REFRESH_TOKEN",
+            },
+            "firebase_email": {
+                "type": "text",
+                "label": "AI User Firebase Email",
+                "required": False,
+                "description": "Alternative to the refresh token: e-mail/password sign-in.",
+            },
+            "firebase_password_env": {
+                "type": "text",
+                "label": "AI User Password Env Var",
+                "required": False,
+                "default": "WORKTWINS_AGENT_FIREBASE_PASSWORD",
+            },
+            "share_representative_text": {
+                "type": "bool",
+                "label": "Share Capability Labels",
+                "required": False,
+                "default": False,
+                "description": "Same consent switch as the desktop wizard. Off: only vectors are uploaded.",
+            },
             "include_transcript": {
                 "type": "bool",
                 "label": "Include Transcript In Output",
@@ -394,6 +484,7 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "window_start": {"type": "text", "label": "Window Start"},
             "window_end": {"type": "text", "label": "Window End"},
             "transcript": {"type": "textarea", "label": "Transcript (testing only)"},
+            "footprint": {"type": "json", "label": "WorkFootPrint Submission"},
         }
 
     @classmethod
@@ -421,6 +512,18 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
         result = self._empty_result()
         try:
             config = self._resolve_config(request)
+            if str(request.get("action") or "").strip().lower() == "footprint":
+                summary = self._footprint_cycle(config, force=True)
+                result.update({
+                    "success": summary.get("status") not in ("error",),
+                    "status": f"footprint_{summary.get('status')}",
+                    "message": summary.get("message", ""),
+                    "error": summary.get("error", ""),
+                    "skipped": True,
+                    "response": None,
+                    "footprint": summary,
+                })
+                return result
             replay = self._replay_window(request)
             if replay:
                 return self._replay(config, replay, result)
@@ -482,6 +585,13 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                     f"{_iso(outcome['wait_until_ms'])}"
                 )
                 cache.clear()
+                if config["footprint_enabled"]:
+                    try:
+                        summary = self._footprint_cycle(config)
+                        if summary.get("status") != "not_due":
+                            BBLogger.log(f"WorkFootPrint: {json.dumps(summary, default=str)[:600]}")
+                    except Exception as exc:  # never stop the snapshots over a failed upload
+                        BBLogger.log(f"WorkFootPrint cycle failed: {exc}")
                 if wait((outcome["wait_until_ms"] - time.time() * 1000) / 1000):
                     break
             # "thin": marked done, continue immediately
@@ -538,6 +648,7 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
 
         snapshot = self._build_transcript(focus, config)
         atom, raw = self._make_atom(snapshot, config, window_start + window_ms)
+        self._store_atom(config, atom, snapshot["target"])
         self._save_state(config["agent_id"], new_state)  # only after the atom exists
         return {
             "kind": "atom",
@@ -656,6 +767,23 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "settle_seconds": self._int(value("settle_seconds"), 60, 0),
             "backfill_since_ms": self._parse_time_ms(value("backfill_since")),
             "error_backoff_seconds": self._int(value("error_backoff_seconds"), 60, 1),
+            "agent_home_root": str(value("agent_home_root", "")
+                                   or os.environ.get("WORKTWINS_AI_AGENTS_HOME", "~/.worktwins_ai_agents")),
+            "footprint_enabled": self._bool(value("footprint_enabled"), True),
+            "footprint_interval_minutes": self._int(value("footprint_interval_minutes"), 60, 1),
+            "footprint_timeout_minutes": self._int(value("footprint_timeout_minutes"), 180, 1),
+            "episode_gap_minutes": self._int(value("episode_gap_minutes"), 30, 1),
+            "workfootprint_dir": str(value("workfootprint_dir", "") or os.environ.get("WORKFOOTPRINT_DIR", "")),
+            "semantizer_url": str(value("semantizer_url", "") or "https://semantizer.worktwins.com").rstrip("/"),
+            "semantizer_auth": str(value("semantizer_auth", "firebase") or "firebase").strip().lower(),
+            "firebase_api_key": str(value("firebase_api_key", "") or os.environ.get(
+                str(value("firebase_api_key_env", "FIREBASE_API_KEY") or "FIREBASE_API_KEY"), "")).strip(),
+            "firebase_refresh_token": os.environ.get(str(value(
+                "firebase_refresh_token_env", "WORKTWINS_AGENT_FIREBASE_REFRESH_TOKEN") or ""), "").strip(),
+            "firebase_email": str(value("firebase_email", "") or "").strip(),
+            "firebase_password": os.environ.get(str(value(
+                "firebase_password_env", "WORKTWINS_AGENT_FIREBASE_PASSWORD") or ""), ""),
+            "share_representative_text": self._bool(value("share_representative_text"), False),
             "model_id": str(value("model_id", DEFAULT_MODEL_ID) or DEFAULT_MODEL_ID).strip(),
             "device": str(value("device", "auto") or "auto").strip().lower(),
             "max_new_tokens": self._int(value("max_new_tokens"), 1400, 64),
@@ -922,6 +1050,387 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                  "dense_summary", "uncertainty"]
         return {key: atom[key] for key in order}
 
+
+    # ------------------------------------------------------------- WorkFootPrint
+    #
+    # Same path as the WorkTwins desktop (footprint.js -> footprint-generator.js ->
+    # main.js 'workfootprint:submit' -> semantizer-client.js), done headless for an AI user.
+
+    SEMANTIZER_SCHEMA_VERSION = "workfootprint"
+    FIREBASE_REFRESH_URL = "https://securetoken.googleapis.com/v1/token"
+    FIREBASE_PASSWORD_URL = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"
+
+    def _agent_home(self, config: dict) -> Path:
+        safe = SAFE_FILENAME_RE.sub("_", config["agent_id"]).strip("._") or "agent"
+        home = Path(config["agent_home_root"]).expanduser() / safe
+        home.mkdir(parents=True, exist_ok=True)
+        return home
+
+    def _store_atom(self, config: dict, atom: dict, target: str) -> None:
+        """Append the atom in the shape footprint.js normaliseAtom() gives screen atoms."""
+        stamp = atom["timestamp"]
+        dt = datetime.fromisoformat(stamp)
+        record = {
+            "id": atom["work_atom_id"],
+            "ts_prefix": dt.astimezone(timezone.utc).strftime("%Y_%m_%d_%H_%M_%S"),
+            "ts_iso": dt.astimezone(timezone.utc).isoformat(),
+            "work_relevance": atom["work_relevance"] or "low_signal",
+            "rankable": bool(atom["rankable"]),
+            "primary_task": atom["primary_task"],
+            "dense_summary": atom["dense_summary"],
+            "applications": list(atom["applications"]),
+            "workflow_stage": atom["workflow_stage"],
+            "user_intent": atom["user_intent"],
+            "screenshot_path": None,
+            "is_placeholder": not (atom["primary_task"] or atom["dense_summary"] or atom["applications"]),
+            "is_low_signal": False,
+            "conversation": _short(target),
+            "source_type": "chat_snapshot",
+        }
+        path = self._agent_home(config) / "atoms.jsonl"
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _load_atoms(self, config: dict) -> list[dict]:
+        path = self._agent_home(config) / "atoms.jsonl"
+        atoms: dict[str, dict] = {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(record, dict) and record.get("id"):
+                        atoms[record["id"]] = record  # last write wins on a retried window
+        except FileNotFoundError:
+            return []
+        return list(atoms.values())
+
+    # -- episodes: port of footprint.js groupAtomsByContentShift / synthesiseEpisode
+
+    @staticmethod
+    def _work_category(atom: dict) -> str:
+        relevance = str(atom.get("work_relevance") or "").lower()
+        if relevance == "non_work":
+            return "nonwork"
+        if relevance in ("work_related", "possibly_work_related"):
+            return "work"
+        return "other"
+
+    @staticmethod
+    def _apps(atom: dict) -> set:
+        return {str(a).lower().strip() for a in atom.get("applications") or [] if str(a).strip()}
+
+    @classmethod
+    def group_atoms(cls, atoms: list[dict], gap_minutes: int = 30) -> list[dict]:
+        """Variable-size episodes that break on a content shift.
+
+        Same rules as the desktop (idle gap, work/non-work flip, disjoint applications),
+        plus a conversation change, because one chat snapshot is one conversation. The
+        gap defaults to 30 minutes instead of 8 because chat snapshots are 10 minutes apart.
+        """
+        asc = sorted((a for a in atoms if not a.get("is_placeholder")), key=lambda a: a.get("ts_prefix") or "")
+        groups, group, prev = [], [], None
+        for atom in asc:
+            boundary = False
+            if prev is not None:
+                gap = (_prefix_seconds(atom.get("ts_prefix")) or 0) - (_prefix_seconds(prev.get("ts_prefix")) or 0)
+                cat_a, cat_p = cls._work_category(atom), cls._work_category(prev)
+                apps_a, apps_p = cls._apps(atom), cls._apps(prev)
+                if gap > gap_minutes * 60:
+                    boundary = True
+                elif atom.get("conversation") != prev.get("conversation"):
+                    boundary = True
+                elif cat_a != cat_p and "other" not in (cat_a, cat_p):
+                    boundary = True
+                elif apps_a and apps_p and not (apps_a & apps_p):
+                    boundary = True
+            if boundary and group:
+                groups.append(cls._synthesise_episode(group))
+                group = []
+            group.append(atom)
+            prev = atom
+        if group:
+            groups.append(cls._synthesise_episode(group))
+        groups.sort(key=lambda e: e.get("ts_prefix") or "", reverse=True)
+        return groups
+
+    @staticmethod
+    def _synthesise_episode(group_asc: list[dict]) -> dict:
+        first = group_asc[0]
+        tasks = [a["primary_task"] for a in group_asc if a.get("primary_task")]
+        summaries = [a["dense_summary"] for a in group_asc if a.get("dense_summary")]
+        app_count: dict[str, int] = {}
+        for atom in group_asc:
+            for app in atom.get("applications") or []:
+                key = str(app).strip()
+                if key:
+                    app_count[key] = app_count.get(key, 0) + 1
+        top_apps = [k for k, _ in sorted(app_count.items(), key=lambda kv: -kv[1])[:4]]
+        headline = _clean_headline(max(summaries, key=len) if summaries else (_most_common(tasks) or ""))
+        workflow = _clean_headline(_most_common(tasks) or "")
+        nonwork = sum(1 for a in group_asc if str(a.get("work_relevance") or "").lower() == "non_work")
+        atoms_desc = sorted(group_asc, key=lambda a: a.get("ts_prefix") or "", reverse=True)
+        return {
+            "id": "ep-" + (first.get("ts_prefix") or first["id"]) + "-" + str(first.get("conversation") or "x"),
+            "ts_prefix": first.get("ts_prefix"),
+            "ts_iso": first.get("ts_iso"),
+            "status": "complete" if len(group_asc) >= 2 else "fragmented_activity",
+            "rankable": True,
+            "summary": headline,
+            "primary_workflow": workflow if workflow and workflow != headline else "",
+            "goal": "",
+            "work_relevance": "non_work" if nonwork > len(group_asc) / 2 else "work_related",
+            "is_placeholder": False,
+            "evidence_quality": {"num_work_atoms": len(group_asc), "coherent_window": True},
+            "atoms": atoms_desc,
+        }
+
+    @staticmethod
+    def episode_for_generator(ep: dict) -> dict:
+        """footprint-generator.js episodeForGenerator(): only the fields the generator reads."""
+        atoms = [{
+            "id": a.get("id"),
+            "ts_prefix": a.get("ts_prefix"),
+            "ts_iso": a.get("ts_iso"),
+            "work_relevance": a.get("work_relevance"),
+            "rankable": a.get("rankable"),
+            "primary_task": a.get("primary_task"),
+            "dense_summary": a.get("dense_summary"),
+            "workflow_stage": a.get("workflow_stage"),
+            "user_intent": a.get("user_intent"),
+            "screenshot_path": None,
+            "is_placeholder": bool(a.get("is_placeholder")),
+            "is_low_signal": bool(a.get("is_low_signal")),
+        } for a in ep.get("atoms") or []]
+        return {
+            "id": ep.get("id"),
+            "ts_prefix": ep.get("ts_prefix"),
+            "ts_iso": ep.get("ts_iso"),
+            "status": ep.get("status"),
+            "rankable": ep.get("rankable"),
+            "summary": ep.get("summary"),
+            "primary_workflow": ep.get("primary_workflow"),
+            "goal": ep.get("goal"),
+            "work_relevance": ep.get("work_relevance"),
+            "is_placeholder": bool(ep.get("is_placeholder")),
+            "evidence_quality": ep.get("evidence_quality"),
+            "atoms": atoms,
+        }
+
+    # -- the cycle
+
+    def _footprint_cycle(self, config: dict, force: bool = False) -> dict:
+        home = self._agent_home(config)
+        root = home / "work_foot_print"
+        root.mkdir(parents=True, exist_ok=True)
+        state_path = home / "footprint_state.json"
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        atoms = self._load_atoms(config)
+        now = time.time()
+        new_atoms = len(atoms) - int(state.get("atoms_at_last_run") or 0)
+        due = now - float(state.get("last_run_at") or 0) >= config["footprint_interval_minutes"] * 60
+        if not force and (new_atoms <= 0 or not due):
+            return {"status": "not_due", "atoms": len(atoms), "new_atoms": new_atoms}
+
+        episodes = [self.episode_for_generator(e) for e in self.group_atoms(atoms, config["episode_gap_minutes"])]
+        summary: dict[str, Any] = {"atoms": len(atoms), "episodes": len(episodes)}
+        if not episodes:
+            summary.update(status="no_episodes", message="No usable WorkAtoms yet.")
+            return summary
+
+        package_dir = self._workfootprint_dir(config)
+        job_id = f"job_{datetime.now(timezone.utc).strftime('%Y_%m_%d_%H_%M_%S')}_{uuid.uuid4().hex[:6]}"
+        job_dir = root / "jobs" / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        input_path, options_path = job_dir / "input.json", job_dir / "options.json"
+        _write_private(input_path, json.dumps({"episodes": episodes}, ensure_ascii=False))
+        _write_private(options_path, json.dumps({
+            "excluded_capability_ids": [],
+            "private_terms": [],
+            "capture_timezone": "UTC",
+        }))
+        env = dict(os.environ)
+        env["WORK_FOOT_PRINT_PATH"] = str(root)
+        timeout = config["footprint_timeout_minutes"] * 60
+        try:
+            lines = self._workfootprint(package_dir, env, timeout, job_dir,
+                                        ["generate", "--input", str(input_path), "--options", str(options_path),
+                                         "--job-id", job_id])
+        finally:
+            for path in (input_path, options_path):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        result = next((l for l in lines if l.get("event") == "result"), None)
+        error = next((l for l in lines if l.get("event") == "error"), None)
+        state.update(last_run_at=now, atoms_at_last_run=len(atoms))
+        _write_private(state_path, json.dumps(state))
+        if result is None:
+            summary.update(status="error", error=(error or {}).get("code") or "generator_failed",
+                           message=(error or {}).get("message", "")[:300])
+            return summary
+        summary.update(snapshot_id=result.get("snapshot_id"), generator_status=result.get("status"))
+
+        args = ["submission", "--exclude", ""]
+        if config["share_representative_text"]:
+            args.append("--share-text")
+        lines = self._workfootprint(package_dir, env, 600, job_dir, args)
+        done = next((l for l in lines if l.get("event") == "done"), None)
+        error = next((l for l in lines if l.get("event") == "error"), None)
+        if done is None:
+            code = (error or {}).get("code") or "submission_failed"
+            summary.update(status="no_capabilities" if code == "nothing_included" else "error", error=code)
+            return summary
+        body_path = Path(done.get("path") or "")
+        try:
+            if root.resolve() not in body_path.resolve().parents:
+                raise ValueError("submission path outside the WorkFootPrint folder")
+            body = json.loads(body_path.read_text(encoding="utf-8"))
+        finally:
+            try:
+                body_path.unlink()
+            except OSError:
+                pass
+        summary.update(records=len(body.get("capability_records") or []),
+                       compatibility_id=body.get("compatibility_id"))
+
+        submitted = self._submit_to_semantizer(config, body)
+        summary.update(submitted)
+        if submitted.get("status") == "submitted":
+            _write_private(root / "last_submitted.json", json.dumps({
+                "snapshot_id": body["snapshot_id"],
+                "generated_at": body.get("generated_at"),
+                "submitted_at": datetime.now(timezone.utc).isoformat(),
+            }))
+        return summary
+
+    def _workfootprint_dir(self, config: dict) -> Path:
+        candidates = [config["workfootprint_dir"]] if config["workfootprint_dir"] else []
+        here = Path(__file__).resolve().parent
+        candidates += [str(here.parent.parent), str(here.parent), str(here)]
+        for candidate in candidates:
+            path = Path(candidate).expanduser()
+            if (path / "workfootprint" / "__main__.py").is_file():
+                return path
+        raise FileNotFoundError(
+            "The worktwins_app 'workfootprint' package was not found. Set workfootprint_dir to the folder "
+            "that contains it (worktwins_app/pipeline)."
+        )
+
+    def _workfootprint(self, package_dir: Path, env: dict, timeout: float, job_dir: Path, args: list[str]) -> list:
+        """Run `python -m workfootprint ...` like footprint-generator.js: JSON lines on stdout, logs to a file."""
+        log_path = job_dir / f"{datetime.now(timezone.utc).strftime('%Y_%m_%d_%H_%M_%S')}-workfootprint-{args[0]}.log"
+        with open(log_path, "ab") as log:
+            completed = subprocess.run(
+                [sys.executable, "-m", "workfootprint", *args],
+                cwd=str(package_dir), env=env, stdout=subprocess.PIPE, stderr=log, timeout=timeout,
+            )
+        lines = []
+        for raw in completed.stdout.decode("utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                lines.append(parsed)
+        return lines
+
+    # -- semantizer + Firebase
+
+    def _submit_to_semantizer(self, config: dict, body: dict) -> dict:
+        base = config["semantizer_url"]
+        parsed = urllib.parse.urlparse(base)
+        if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost"):
+            return {"status": "error", "error": "semantizer_url_not_https"}
+        token = self._semantizer_token(config)
+        health = self._http_json("GET", f"{base}/health", None, None, config)
+        if not health.get("database"):
+            return {"status": "error", "error": "database_unavailable"}
+        if health.get("schema_version") != self.SEMANTIZER_SCHEMA_VERSION:
+            return {"status": "error", "error": "schema_mismatch"}
+        if body.get("compatibility_id") not in (health.get("compatibility_ids") or []):
+            return {"status": "error", "error": "incompatible_embedding_model"}
+        try:
+            reply = self._http_json("POST", f"{base}/workfootprints/submit", body, token, config)
+        except _HttpError as exc:
+            code = {401: "unauthorized", 403: "unauthorized", 409: "stale_snapshot", 422: "rejected_by_server",
+                    503: "database_unavailable"}.get(exc.status, f"http_{exc.status}")
+            return {"status": "error", "error": code}
+        if not reply.get("accepted"):
+            return {"status": "error", "error": reply.get("error_code") or "not_accepted",
+                    "message": reply.get("message", "")}
+        return {
+            "status": "submitted",
+            "principal": _jwt_subject(token) if config["semantizer_auth"] == "firebase" else config["agent_id"],
+            "duplicate": bool(reply.get("duplicate")),
+            "records_accepted": reply.get("records_accepted", 0),
+            "records_retired": reply.get("records_retired", 0),
+            "affinity_rows_written": reply.get("affinity_rows_written", 0),
+            "candidate_users": reply.get("candidate_users", 0),
+        }
+
+    def _semantizer_token(self, config: dict) -> str:
+        if config["semantizer_auth"] == "dev":
+            return f"token:{config['agent_id']}"
+        cached = getattr(self, "_firebase_cache", None)
+        if cached and cached["expires_at"] > time.time() + 120:
+            return cached["id_token"]
+        key = config["firebase_api_key"]
+        if not key:
+            raise RuntimeError("FIREBASE_API_KEY is not set; the semantizer needs the AI user's Firebase ID token.")
+        refresh = (cached or {}).get("refresh_token") or config["firebase_refresh_token"]
+        if refresh:
+            data = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh}).encode()
+            request = urllib.request.Request(f"{self.FIREBASE_REFRESH_URL}?key={urllib.parse.quote(key)}", data=data,
+                                             headers={"Content-Type": "application/x-www-form-urlencoded"})
+            reply = self._open_json(request, config)
+            id_token, new_refresh, expires = reply.get("id_token"), reply.get("refresh_token"), reply.get("expires_in")
+        elif config["firebase_email"] and config["firebase_password"]:
+            payload = json.dumps({"email": config["firebase_email"], "password": config["firebase_password"],
+                                  "returnSecureToken": True}).encode()
+            request = urllib.request.Request(f"{self.FIREBASE_PASSWORD_URL}?key={urllib.parse.quote(key)}",
+                                             data=payload, headers={"Content-Type": "application/json"})
+            reply = self._open_json(request, config)
+            id_token, new_refresh, expires = reply.get("idToken"), reply.get("refreshToken"), reply.get("expiresIn")
+        else:
+            raise RuntimeError("No Firebase credential for the AI user: set its refresh token or e-mail/password env.")
+        if not id_token:
+            raise RuntimeError("Firebase did not return an ID token.")
+        self._firebase_cache = {"id_token": id_token, "refresh_token": new_refresh or refresh,
+                                "expires_at": time.time() + float(expires or 3600)}
+        return id_token
+
+    def _http_json(self, method: str, url: str, body: dict | None, token: str | None, config: dict) -> dict:
+        headers = {"Accept": "application/json"}
+        data = None
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        return self._open_json(urllib.request.Request(url, data=data, headers=headers, method=method), config)
+
+    @staticmethod
+    def _open_json(request, config: dict) -> dict:
+        try:
+            with urllib.request.urlopen(request, timeout=max(60, config["http_timeout_seconds"])) as response:
+                parsed = json.loads(response.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            raise _HttpError(exc.code) from exc
+        return parsed if isinstance(parsed, dict) else {}
+
     @staticmethod
     def _atom_id(agent_id: str, timestamp: str) -> str:
         stamp = re.sub(r"[^0-9]", "", timestamp)[:14]
@@ -1056,7 +1565,65 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "window_start": "",
             "window_end": "",
             "transcript": "",
+            "footprint": {},
         }
+
+
+class _HttpError(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+_HEADLINE_OPENERS = re.compile(
+    r"^(the screenshot|the image|this screenshot|this image|the screen|the transcript|the conversation)\s+"
+    r"(shows?|displays?|depicts?|features?|captures?)\s+(a|an|the)?\s*", re.I)
+
+
+def _clean_headline(text: str) -> str:
+    t = re.sub(r"^in the (screenshot|transcript|conversation),?\s*", "", str(text or "").strip(), flags=re.I)
+    t = _HEADLINE_OPENERS.sub("", t).strip()
+    return t[:1].upper() + t[1:] if t else ""
+
+
+def _most_common(values: list[str]) -> str | None:
+    counts: dict[str, int] = {}
+    best, best_n = None, 0
+    for value in values:
+        if value:
+            counts[value] = counts.get(value, 0) + 1
+            if counts[value] > best_n:
+                best, best_n = value, counts[value]
+    return best
+
+
+def _prefix_seconds(prefix: str | None) -> int | None:
+    if not prefix or len(prefix) < 19:
+        return None
+    try:
+        dt = datetime.strptime(prefix[:19], "%Y_%m_%d_%H_%M_%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return int(dt.timestamp())
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _jwt_subject(token: str) -> str:
+    """The Firebase uid in an ID token (unverified; the semantizer verifies it)."""
+    import base64
+
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return str(json.loads(base64.urlsafe_b64decode(payload)).get("sub") or "")
+    except Exception:
+        return ""
 
 
 def _floor(value_ms: float, window_ms: float) -> float:
