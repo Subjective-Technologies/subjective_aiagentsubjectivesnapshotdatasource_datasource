@@ -751,7 +751,7 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             firebase_token = os.environ.get(firebase_env, "").strip()
 
         return {
-            "devagents_url": str(value("devagents_url", "http://127.0.0.1:8080")).rstrip("/"),
+            "devagents_url": str(value("devagents_url", "") or "http://127.0.0.1:8080").rstrip("/"),
             "token": token,
             "firebase_user_id": str(value("firebase_user_id", "") or "").strip(),
             "firebase_company_name": str(value("firebase_company_name", "") or "").strip(),
