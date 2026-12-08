@@ -1,4 +1,4 @@
-"""Tests with a fake devagents API, a fake Qwen and a controllable clock.
+"""Tests with a fake devagents API, a fake CLIProxy model and a controllable clock.
 
 Run: python -m pytest tests -q
 """
@@ -159,9 +159,9 @@ def api(monkeypatch):
 def prompts(monkeypatch):
     seen = []
 
-    def fake_generate(self, prompt, config):
-        seen.append(prompt)
-        return "```json\n" + json.dumps(GOOD_ATOM) + "\n```"
+    def fake_generate(self, system, user, config):
+        seen.append(system + "\n" + user)
+        return "```json\n" + json.dumps(GOOD_ATOM) + "\n```", "fake-model"
 
     monkeypatch.setattr(DS, "_generate", fake_generate)
     return seen
@@ -209,7 +209,8 @@ def test_closed_window_becomes_one_atom_then_waits(tmp_path, clock, api, prompts
     assert list(atom) == ["work_atom_id", "timestamp", "source_type", "work_relevance", "rankable",
                           "primary_task", "subtask", "workflow_stage", "user_intent", "applications",
                           "business_objects", "domain_knowledge", "procedural_skills", "dense_summary",
-                          "uncertainty"]
+                          "uncertainty", "written_by", "model"]
+    assert atom["written_by"] == "cliproxy" and result["written_by"] == "cliproxy"
     assert atom["source_type"] == "chat_snapshot" and atom["rankable"] is True
     assert atom["applications"] == ["PostgreSQL", "pgvector"]
     assert atom["timestamp"] == iso(T0 + 10 * MIN)
@@ -345,10 +346,10 @@ def test_replay_reads_old_window_and_keeps_state(tmp_path, clock, api, prompts):
 
 
 def test_invalid_model_output_fails_closed(tmp_path, clock, api, monkeypatch):
-    monkeypatch.setattr(DS, "_generate", lambda self, prompt, config: "I think the user is coding.")
+    monkeypatch.setattr(DS, "_generate", lambda self, system, user, config: ("I think the user is coding.", "m"))
     api.add("llm:a", "user", "fix the bug", T0 - 10 * MIN + 1 * MIN)
     api.add("llm:a", "assistant", "fixed", T0 - 10 * MIN + 2 * MIN)
-    result = make(tmp_path, backfill_since=iso(T0 - 10 * MIN)).run({})
+    result = make(tmp_path, backfill_since=iso(T0 - 10 * MIN), fallback_enabled=False).run({})
     atom = json.loads(result["response"])
     assert result["success"] and atom["work_relevance"] == "low_signal" and atom["rankable"] is False
     assert "not valid JSON" in result["message"]
@@ -356,7 +357,7 @@ def test_invalid_model_output_fails_closed(tmp_path, clock, api, monkeypatch):
 
 def test_rankable_requires_work_related(tmp_path, clock, api, monkeypatch):
     bad = dict(GOOD_ATOM, work_relevance="possibly_work_related", rankable=True)
-    monkeypatch.setattr(DS, "_generate", lambda self, prompt, config: json.dumps(bad))
+    monkeypatch.setattr(DS, "_generate", lambda self, system, user, config: (json.dumps(bad), "m"))
     api.add("llm:a", "user", "a", T0 - 10 * MIN + 1 * MIN)
     api.add("llm:a", "assistant", "b", T0 - 10 * MIN + 2 * MIN)
     atom = json.loads(make(tmp_path, backfill_since=iso(T0 - 10 * MIN)).run({})["response"])

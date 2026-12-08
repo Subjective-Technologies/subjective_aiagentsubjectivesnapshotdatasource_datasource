@@ -1,8 +1,8 @@
 [project]
 name = "subjective_aiagentsubjectivesnapshotdatasource_datasource"
-description = "AI agent subjective snapshot: devagents conversations -> redacted transcript -> Qwen WorkAtom JSON"
+description = "AI agent subjective snapshot: devagents conversations -> redacted transcript -> CLIProxy (or MiniLM fallback) WorkAtom JSON"
 readme = "README.md"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.11"
 dependencies = [
     "subjective-abstract-data-source-package @ git+https://github.com/Subjective-Technologies/subjective-abstract-data-source-package.git",
@@ -10,5 +10,4 @@ dependencies = [
     "brainboost-configuration-package @ git+https://github.com/Subjective-Technologies/brainboost_configuration_package.git",
     "transformers>=4.45.0",
     "torch>=2.0.0",
-    "accelerate>=0.26.0",
 ]

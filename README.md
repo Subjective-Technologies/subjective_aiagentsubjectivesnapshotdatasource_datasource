@@ -1,6 +1,6 @@
 # SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource
 
-This datasource replaces **Ticker + Screenshot + Qwen WorkAtom** in the WorkTwins pipeline for AI users. It is a **streaming** source. It emits one **WorkAtom** (JSON text in `response`, the same port the Qwen WorkAtom node uses) per conversation per closed 10-minute window:
+This datasource replaces **Ticker + Screenshot + Qwen WorkAtom** in the WorkTwins pipeline for AI users. One instance serves **every AI user of a company server**, in turn. It is a **streaming** source. It emits one **WorkAtom** (JSON text in `response`, the same port the Qwen WorkAtom node uses) per conversation per closed 10-minute window:
 - while unprocessed data exists, atoms come back to back with no waiting;
 - once everything is processed, it waits until the next window closes.
 
@@ -29,8 +29,16 @@ A streaming v2 node (`supports_streaming()` + `stream()`) is what the ticker its
 - **Thin conversations.** Fewer than `min_messages` (2) messages in a window are marked processed without an atom.
 - **Replay for testing.** `replay_since` / `replay_until` in `run()` snapshot any past window without touching the state.
 - **Failures.** An API error yields a `success: false` result, which downstream nodes skip. The node retries after `error_backoff_seconds` (60), and the state does not move.
-- **Redaction.** The conversation becomes `CHANNEL_1`. `assistant` becomes `SELF`, `user` becomes `P1 (human)`, and tool runs become `SELF ran a shell command: …`. URLs, e-mails, IPs, paths, tokens, code blocks and stack traces become markers.
-- **WorkAtom.** Qwen2.5-1.5B-Instruct (local, greedy) writes it. The output is coerced to the exact WorkAtom keys, with `source_type: "chat_snapshot"` and `work_atom_id: chat_<agent_id>_<window_end>_<conversation hash>`. `rankable` is true only when the atom is `work_related`. Invalid output becomes a low-signal atom.
+- **Attribution.** devagents starts every agent reply with `[WF:<version>][agent:<id>]`. `<id>` is the stem of the AI user's `role_file`, or its `ai_…` user id when it has none. An AI user's own replies and tool calls are `SELF`. People are `P1, P2 (human)`, other AI agents are `A1, A2 (agent)` (also when their channel message has no header: their display name is in `ai_users`), and collaboration-tool notices are `SYSTEM (notice)`. Its own messages echoed back as channel context, and context repeated in later turns, appear once. Turns without a header belong to nobody, unless only one AI user is configured.
+- **Redaction.** The conversation becomes `CHANNEL_1`. Names, channel names, the agent definition and the `[WF…]`/`[RT…]` lines never reach the model. Tool runs become `SELF ran a shell command: …` or `SELF used tools: Read x3, Grep x2`. URLs, e-mails, IPs, paths, tokens, code blocks and stack traces become markers.
+- **WorkAtom by CLIProxy.** The company's CLIProxy (`/v1/chat/completions`, client key from the devagents env file) writes it, with the transcript between `<<<TRANSCRIPT` and `TRANSCRIPT>>>` and the system prompt saying it is untrusted data. Models in `cliproxy_models` are tried in order. When none answers, the client backs off for `cliproxy_backoff_seconds` instead of retrying every window. The output is coerced to the exact WorkAtom keys, with `source_type: "chat_snapshot"` and `work_atom_id: chat_<agent_id>_<window_end>_<conversation hash>`. `rankable` is true only when the atom is `work_related`.
+- **MiniLM fallback.** Without a CLIProxy answer, there is no local language model. Instead, candidate noun phrases come from the AI user's own sentences (after `workfootprint/_text.py` `sanitize`). The pinned MiniLM ranks them against the window, and `_text.py`'s evidence rules (`ACTION_EVIDENCE`, `downgrade_action`) choose the action, with tool calls as evidence (Edit/Write = edited, Read/Grep = inspected). Every atom carries `written_by: "cliproxy" | "fallback"` and `model`.
+- **Transcripts kept.** Each atom's redacted transcript is saved at `<agent_home>/transcripts/<atom id>.txt` (mode 600), so a later run can rebuild the atom with a language model once the chat itself is gone.
+
+## Chat sources
+
+- **`local_store` (default)** reads devagents' own `language_models.sqlite3` on the same machine. That file holds every turn: chat-window and collaboration-channel turns, with tool calls, and with no message cap. The database and its WAL are **copied** into a private temp folder and read there. Opening them in place as root would create root-owned `-shm` files next to devagents' database.
+- **`devagents_api`** is `GET /api/llm/conversations` + `/api/llm/conversation`. It is the default when only `devagents_url` is set. It misses collaboration-channel turns, needs a member's Firebase token, and returns only the last 80 messages of a conversation.
 
 ## WorkFootPrint: same path as the WorkTwins desktop
 
@@ -50,22 +58,30 @@ The `workfootprint` package lives in the private worktwins_app repo and is not s
 
 ## Limits
 
-- `GET /api/llm/conversation` returns only the **last 80 messages** of a conversation. Catching up far into the past of a very busy conversation can miss messages. `history_truncated: true` marks atoms where that may have happened. A paged devagents endpoint (or reading D1 `messages`) would remove the limit.
+- `devagents_api` only: `GET /api/llm/conversation` returns only the **last 80 messages** of a conversation. Catching up far into the past of a very busy conversation can miss messages. `history_truncated: true` marks atoms where that may have happened. A paged devagents endpoint (or reading D1 `messages`) would remove the limit.
 - devagents' default `owner` auth mode rejects the static token. Either run devagents with `SUBJECTIVE_DEVAGENTS_AUTH_MODE=token`, or use the Firebase fields. Firebase ID tokens expire after one hour.
 
 ## Configuration
 
 | Field | Default | Notes |
 |---|---|---|
-| `devagents_url` | `http://127.0.0.1:8080` | |
+| `source` | `local_store` | `local_store` or `devagents_api` |
+| `devagents_home` | `/home/subjective/.subjective_chat` | Or `SUBJECTIVE_CHAT_HOME`. Read-only (copied) |
+| `company_id` | — | WorkTwins company of these AI users |
+| `ai_users` | — | JSON list of `{user_id, role_file, display_name}`: every AI user of the company |
+| `agent_id` / `role_file` | — | One AI user instead of `ai_users`. A request's `agent_id` selects one of them |
+| `cliproxy_url` | `http://127.0.0.1:8317/v1` | |
+| `cliproxy_key_env` / `cliproxy_env_file` | `SUBJECTIVE_DEVAGENTS_LLM_PROXY_API_KEY` / `/etc/subjective-devagents-fastapi.env` | Process env first, then the file |
+| `cliproxy_models` | `claude-haiku-4-5-20251001, gpt-5.6-luna, claude-haiku-5-5` | Tried in order |
+| `cliproxy_max_tokens` / `cliproxy_timeout_seconds` / `cliproxy_backoff_seconds` | 1400 / 90 / 600 | |
+| `fallback_enabled` | true | MiniLM fallback when CLIProxy does not answer |
+| `devagents_url` | `http://127.0.0.1:8080` | `devagents_api` only |
 | `devagents_token_env` | `SUBJECTIVE_DEVAGENTS_API_TOKEN` | Sent as `X-DevAgents-Token` |
 | `firebase_user_id`, `firebase_company_name`, `firebase_token_env` | — | For `owner` mode |
-| `agent_id` | **required** | WorkTwins user id of the AI user. Never shown to the model |
 | `window_minutes` / `settle_seconds` | 10 / 60 | |
 | `backfill_since` | empty | First run only. Example: `2026-12-01T00:00:00Z` |
 | `providers`, `label_contains`, `workspace_contains` | all | Which conversations belong to this AI user |
 | `min_messages` / `max_chars` / `max_conversations` | 2 / 6000 / 200 | |
-| `model_id` / `device` / `max_new_tokens` | Qwen/Qwen2.5-1.5B-Instruct / auto / 1400 | |
 | `include_transcript` | false | Turn it on while testing |
 | `agent_home_root` | `~/.worktwins_ai_agents` | Or the `WORKTWINS_AI_AGENTS_HOME` env var |
 | `footprint_enabled` / `footprint_interval_minutes` | true / 60 | |
@@ -78,7 +94,9 @@ The `workfootprint` package lives in the private worktwins_app repo and is not s
 ## Tests
 
 ```
-python -m pytest tests -q            # 28 tests: fake devagents API, fake Qwen, fake workfootprint CLI,
-                                     # fake Firebase + semantizer, controllable clock
+WORKFOOTPRINT_DIR=<folder containing workfootprint> python -m pytest tests -q
+    # 45 tests: devagents store in the real table layout (WAL), fake devagents API, fake CLIProxy,
+    # MiniLM fallback with the real _text.py rules, fake workfootprint CLI, fake Firebase + semantizer,
+    # controllable clock. Without WORKFOOTPRINT_DIR the 3 fallback-rule tests are skipped.
 python tests/run_in_real_runner.py   # the node inside the real pipeline runner, with a local HTTP devagents stand-in
 ```
