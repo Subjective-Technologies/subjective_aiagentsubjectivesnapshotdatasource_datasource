@@ -477,6 +477,23 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                 "required": False,
                 "description": "Folder that contains the worktwins_app 'workfootprint' package. Default: the bundle root.",
             },
+            "footprint_generator_module": {
+                "type": "text",
+                "label": "Generator Module",
+                "required": False,
+                "default": "workfootprint",
+                "description": "Module run as 'python -m <module> generate|submission' (same JSON-lines protocol). "
+                               "Company servers use worktwins_ai_agents.footprint: CLIProxy text, no local LLM.",
+            },
+            "semantizer_target": {
+                "type": "select",
+                "label": "Submit As",
+                "required": False,
+                "default": "self",
+                "options": ["self", "company_ai_user"],
+                "description": "self: /workfootprints/submit as the signed-in user. company_ai_user: "
+                               "/companies/{company_id}/ai-users/{AI user}/workfootprints with a collaborator's token.",
+            },
             "semantizer_url": {
                 "type": "url",
                 "label": "Semantizer URL",
@@ -496,6 +513,13 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                 "label": "Firebase API Key Env Var",
                 "required": False,
                 "default": "FIREBASE_API_KEY",
+            },
+            "firebase_credentials_file": {
+                "type": "text",
+                "label": "Firebase Credentials File",
+                "required": False,
+                "description": "JSON file (mode 600) with the signed-in person's refresh_token. A rotated token "
+                               "is written back. Takes precedence over the refresh token env var.",
             },
             "firebase_refresh_token_env": {
                 "type": "text",
@@ -929,6 +953,10 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "workfootprint_dir": str(value("workfootprint_dir", "") or os.environ.get("WORKFOOTPRINT_DIR", "")),
             "semantizer_url": str(value("semantizer_url", "") or "https://semantizer.worktwins.com").rstrip("/"),
             "semantizer_auth": str(value("semantizer_auth", "firebase") or "firebase").strip().lower(),
+            "semantizer_target": str(value("semantizer_target", "self") or "self").strip().lower(),
+            "footprint_generator_module": str(value("footprint_generator_module", "")
+                                              or "workfootprint").strip(),
+            "firebase_credentials_file": str(value("firebase_credentials_file", "") or "").strip(),
             "firebase_api_key": str(value("firebase_api_key", "") or os.environ.get(
                 str(value("firebase_api_key_env", "FIREBASE_API_KEY") or "FIREBASE_API_KEY"), "")).strip(),
             "firebase_refresh_token": os.environ.get(str(value(
@@ -1782,7 +1810,7 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
         try:
             lines = self._workfootprint(package_dir, env, timeout, job_dir,
                                         ["generate", "--input", str(input_path), "--options", str(options_path),
-                                         "--job-id", job_id])
+                                         "--job-id", job_id], module=config["footprint_generator_module"])
         finally:
             for path in (input_path, options_path):
                 try:
@@ -1802,7 +1830,8 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
         args = ["submission", "--exclude", ""]
         if config["share_representative_text"]:
             args.append("--share-text")
-        lines = self._workfootprint(package_dir, env, 600, job_dir, args)
+        lines = self._workfootprint(package_dir, env, 600, job_dir, args,
+                                    module=config["footprint_generator_module"])
         done = next((l for l in lines if l.get("event") == "done"), None)
         error = next((l for l in lines if l.get("event") == "error"), None)
         if done is None:
@@ -1835,12 +1864,15 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
     def _workfootprint_dir(self, config: dict) -> Path:
         return _workfootprint_dir(config)
 
-    def _workfootprint(self, package_dir: Path, env: dict, timeout: float, job_dir: Path, args: list[str]) -> list:
+    def _workfootprint(self, package_dir: Path, env: dict, timeout: float, job_dir: Path, args: list[str],
+                       module: str = "workfootprint") -> list:
         """Run `python -m workfootprint ...` like footprint-generator.js: JSON lines on stdout, logs to a file."""
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", module or ""):
+            raise ValueError("footprint_generator_module must be a Python module name")
         log_path = job_dir / f"{datetime.now(timezone.utc).strftime('%Y_%m_%d_%H_%M_%S')}-workfootprint-{args[0]}.log"
         with open(log_path, "ab") as log:
             completed = subprocess.run(
-                [sys.executable, "-m", "workfootprint", *args],
+                [sys.executable, "-m", module, *args],
                 cwd=str(package_dir), env=env, stdout=subprocess.PIPE, stderr=log, timeout=timeout,
             )
         lines = []
@@ -1871,8 +1903,15 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             return {"status": "error", "error": "schema_mismatch"}
         if body.get("compatibility_id") not in (health.get("compatibility_ids") or []):
             return {"status": "error", "error": "incompatible_embedding_model"}
+        path = "/workfootprints/submit"
+        if config["semantizer_target"] == "company_ai_user":
+            company = config.get("company_id") or ""
+            if not re.fullmatch(r"company_[A-Za-z0-9]{1,64}", company):
+                return {"status": "error", "error": "company_id_required"}
+            path = (f"/companies/{urllib.parse.quote(company, safe='')}/ai-users/"
+                    f"{urllib.parse.quote(config['agent_id'], safe='')}/workfootprints")
         try:
-            reply = self._http_json("POST", f"{base}/workfootprints/submit", body, token, config)
+            reply = self._http_json("POST", f"{base}{path}", body, token, config)
         except _HttpError as exc:
             code = {401: "unauthorized", 403: "unauthorized", 409: "stale_snapshot", 422: "rejected_by_server",
                     503: "database_unavailable"}.get(exc.status, f"http_{exc.status}")
@@ -1888,6 +1927,9 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "records_retired": reply.get("records_retired", 0),
             "affinity_rows_written": reply.get("affinity_rows_written", 0),
             "candidate_users": reply.get("candidate_users", 0),
+            **({"humans_compared": reply.get("humans_compared", 0),
+                "ai_peers_compared": reply.get("ai_peers_compared", 0)}
+               if config["semantizer_target"] == "company_ai_user" else {}),
         }
 
     def _semantizer_token(self, config: dict) -> str:
@@ -1899,7 +1941,9 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
         key = config["firebase_api_key"]
         if not key:
             raise RuntimeError("FIREBASE_API_KEY is not set; the semantizer needs the AI user's Firebase ID token.")
-        refresh = (cached or {}).get("refresh_token") or config["firebase_refresh_token"]
+        credentials_file = config.get("firebase_credentials_file") or ""
+        stored = _read_credentials(credentials_file) if credentials_file else {}
+        refresh = (cached or {}).get("refresh_token") or stored.get("refresh_token") or config["firebase_refresh_token"]
         if refresh:
             data = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh}).encode()
             request = urllib.request.Request(f"{self.FIREBASE_REFRESH_URL}?key={urllib.parse.quote(key)}", data=data,
@@ -1919,6 +1963,9 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             raise RuntimeError("Firebase did not return an ID token.")
         self._firebase_cache = {"id_token": id_token, "refresh_token": new_refresh or refresh,
                                 "expires_at": time.time() + float(expires or 3600)}
+        if credentials_file and new_refresh and new_refresh != stored.get("refresh_token"):
+            _replace_private(Path(credentials_file).expanduser(),
+                             json.dumps({**stored, "refresh_token": new_refresh}))
         return id_token
 
     def _http_json(self, method: str, url: str, body: dict | None, token: str | None, config: dict) -> dict:
@@ -2204,6 +2251,21 @@ _CONTRACTION = re.compile(r"\b\w+['\u2019]\w*\b")
 _PHRASE_WORD = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*$")
 
 
+def _read_credentials(path: str) -> dict:
+    """The signed-in person's credentials file: JSON with refresh_token (or the bare token)."""
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    except OSError:
+        raise RuntimeError("Firebase credentials file is missing; sign in first.") from None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = {"refresh_token": text}
+    if not isinstance(data, dict) or not str(data.get("refresh_token") or "").strip():
+        raise RuntimeError("Firebase credentials file has no refresh_token; sign in again.")
+    return data
+
+
 def _ensure_workfootprint_path(config: dict) -> None:
     package_dir = str(_workfootprint_dir(config))
     if package_dir not in sys.path:
@@ -2340,6 +2402,13 @@ def _write_private(path: Path, text: str) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
+
+
+def _replace_private(path: Path, text: str) -> None:
+    """Write a mode-600 file atomically, so a crash never leaves a half-written credential."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    _write_private(tmp, text)
+    os.replace(tmp, path)
 
 
 def _jwt_subject(token: str) -> str:

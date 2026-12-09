@@ -69,24 +69,26 @@ class FakeServices:
         self.submit_status = 200
         self.submissions = []
         self.firebase_calls = []
+        self.rotate_to = None
 
     def urlopen(self, request, timeout):
         parsed = urllib.parse.urlparse(request.full_url)
         if parsed.netloc == "securetoken.googleapis.com":
             form = dict(urllib.parse.parse_qsl(request.data.decode()))
             self.firebase_calls.append(form)
-            return base._Response({"id_token": _id_token("firebase-uid-atlas"), "refresh_token": form["refresh_token"],
-                                   "expires_in": "3600"})
+            return base._Response({"id_token": _id_token("firebase-uid-atlas"),
+                                   "refresh_token": self.rotate_to or form["refresh_token"], "expires_in": "3600"})
         if parsed.netloc == "semantizer.test":
             if parsed.path == "/health":
                 return base._Response(self.health)
-            if parsed.path == "/workfootprints/submit":
+            if parsed.path == "/workfootprints/submit" or parsed.path.endswith("/workfootprints"):
                 if self.submit_status != 200:
                     raise module.urllib.error.HTTPError(request.full_url, self.submit_status, "x", {}, None)
-                self.submissions.append({"auth": request.get_header("Authorization"),
+                self.submissions.append({"auth": request.get_header("Authorization"), "path": parsed.path,
                                          "body": json.loads(request.data)})
                 return base._Response({"accepted": True, "snapshot_id": "snap_1", "duplicate": False,
-                                       "records_accepted": 1, "affinity_rows_written": 3, "candidate_users": 2})
+                                       "records_accepted": 1, "affinity_rows_written": 3, "candidate_users": 2,
+                                       "humans_compared": 5, "ai_peers_compared": 1})
         return self.devagents.urlopen(request, timeout)
 
 
@@ -248,6 +250,57 @@ def test_dev_auth_and_share_text(tmp_path, clock, services, prompts, cli):
     assert services.submissions[0]["auth"] == "Bearer token:ai_atlas"
     assert services.submissions[0]["body"]["consent"]["share_representative_text"] is True
     assert services.firebase_calls == []
+
+
+def test_company_server_submits_for_the_ai_user_with_a_stored_sign_in(tmp_path, clock, services, prompts, cli,
+                                                                    monkeypatch):
+    busy_backlog(services.devagents)
+    produce_all(tmp_path, cli)
+    monkeypatch.delenv("WORKTWINS_AGENT_FIREBASE_REFRESH_TOKEN")
+    creds = tmp_path / "state" / "credentials.json"
+    creds.parent.mkdir()
+    creds.write_text(json.dumps({"refresh_token": "refresh-file", "user_id": "uid-1"}))
+    creds.chmod(0o600)
+    services.rotate_to = "refresh-rotated"
+    fp = make(tmp_path, cli, semantizer_target="company_ai_user", company_id="company_acme1",
+              firebase_credentials_file=str(creds)).run({"action": "footprint"})["footprint"]
+    assert fp["status"] == "submitted", fp
+    assert fp["humans_compared"] == 5 and fp["ai_peers_compared"] == 1
+    sent = services.submissions[0]
+    assert sent["path"] == "/companies/company_acme1/ai-users/ai_atlas/workfootprints"
+    assert sent["auth"] == "Bearer " + _id_token("firebase-uid-atlas")
+    assert services.firebase_calls == [{"grant_type": "refresh_token", "refresh_token": "refresh-file"}]
+    # The rotated token replaces the stored one, private, and other fields are kept.
+    assert json.loads(creds.read_text()) == {"refresh_token": "refresh-rotated", "user_id": "uid-1"}
+    assert creds.stat().st_mode & 0o777 == 0o600
+    assert not [p for p in creds.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_company_target_needs_a_company_and_a_sign_in(tmp_path, clock, services, prompts, cli, monkeypatch):
+    busy_backlog(services.devagents)
+    produce_all(tmp_path, cli)
+    fp = make(tmp_path, cli, semantizer_target="company_ai_user", company_id="").run(
+        {"action": "footprint"})["footprint"]
+    assert fp["error"] == "company_id_required" and services.submissions == []
+    result = make(tmp_path, cli, semantizer_target="company_ai_user", company_id="company_acme1",
+                  firebase_credentials_file=str(tmp_path / "missing.json")).run({"action": "footprint"})
+    assert "sign in first" in (result["error"] or json.dumps(result["footprint"]))
+
+
+def test_generator_module_is_configurable(tmp_path, clock, services, prompts, cli):
+    busy_backlog(services.devagents)
+    produce_all(tmp_path, cli)
+    (cli / "server_fp").mkdir()
+    (cli / "server_fp" / "__init__.py").write_text("")
+    (cli / "server_fp" / "__main__.py").write_text(
+        "import os, pathlib\n"
+        "pathlib.Path(os.environ['WORK_FOOT_PRINT_PATH'], 'used_server_fp').write_text('1')\n"
+        + FAKE_CLI)
+    fp = make(tmp_path, cli, footprint_generator_module="server_fp").run({"action": "footprint"})["footprint"]
+    assert fp["status"] == "submitted", fp
+    assert (tmp_path / "home" / "ai_atlas" / "work_foot_print" / "used_server_fp").exists()
+    bad = make(tmp_path, cli, footprint_generator_module="x; rm -rf /").run({"action": "footprint"})
+    assert "module name" in (bad["error"] or json.dumps(bad["footprint"]))
 
 
 def test_missing_firebase_credentials_is_a_clear_error(tmp_path, clock, services, prompts, cli, monkeypatch):
