@@ -52,6 +52,18 @@ The desktop builds the WorkFootPrint from WorkAtoms, not from the pipeline's Wor
 
 This runs while the stream is idle (caught up), at most every `footprint_interval_minutes` (60), and only when there are new atoms. Upload failures are logged and never stop the snapshots. To force one run, call `run({"action": "footprint"})`.
 
+### The agent definition
+
+An AI user that has never chatted has no atoms, so it would have no WorkFootPrint and nothing to compare. Its role file says what it owns and does, so that text goes in too:
+
+- **Where it is read.** The node reads the role file from DevAgents' copy of the company's published workflow: `<workflow_root>/<company_id>/<newest version>/<role_file>`. `workflow_root` defaults to `<devagents_home>/workflows`. It adds the AI user's row of `agents/registry.md`. The node only reads this copy. It needs no token and makes no network call.
+- **How it becomes episodes.** Each Markdown section is cut into chunks under the generator's unit size, and each chunk becomes one rankable episode (`ep-definition-<digest>-NN`). Code fences, tables and list markers become plain sentences. The episodes are dated at the run, because the role is in force now. A role dated at its publication would fade out of the 24-hour and 7-day scopes.
+- **When it runs.** The run repeats every `definition_refresh_hours` (24), even without chats. It runs at once when the role file, its registry row or the published version changes.
+- **Chats.** An AI user's chats are added to the same WorkFootPrint.
+- **When there is no definition.** An AI user with no role file, or whose role file is not in the newest published version, has none.
+
+Role text is written as instructions ("Own deployment and CI/CD"), not as a record of work done. The server bundle's generator module therefore accepts the model's action as declared for stories made only of definition units. The subject must still appear in the role text.
+
 The semantizer stores the vectors under the token's Firebase uid, so **the AI user's Firebase uid is its WorkTwins user id**. Use that uid as `agent_id`.
 
 The `workfootprint` package lives in the private worktwins_app repo and is not shipped in this public repo. Point `workfootprint_dir` (or the `WORKFOOTPRINT_DIR` env var) at the folder that contains it. In the server bundle, that folder is the bundle root.
@@ -85,6 +97,8 @@ The `workfootprint` package lives in the private worktwins_app repo and is not s
 | `include_transcript` | false | Turn it on while testing |
 | `agent_home_root` | `~/.worktwins_ai_agents` | Or the `WORKTWINS_AI_AGENTS_HOME` env var |
 | `footprint_enabled` / `footprint_interval_minutes` | true / 60 | |
+| `include_definition` / `definition_refresh_hours` | true / 24 | The AI user's role file in its WorkFootPrint |
+| `workflow_root` | `<devagents_home>/workflows` | Or `SUBJECTIVE_DEVAGENTS_WORKFLOW_ROOT`, as in DevAgents |
 | `workfootprint_dir` | bundle root | Folder containing worktwins_app's `workfootprint` package |
 | `semantizer_url` / `semantizer_auth` | `https://semantizer.worktwins.com` / `firebase` | `dev` sends `token:<agent_id>` |
 | `firebase_api_key_env` | `FIREBASE_API_KEY` | Web API key of the `subjectivetechnologies-login` project |

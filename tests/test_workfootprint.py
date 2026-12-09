@@ -357,3 +357,144 @@ def test_target_none_generates_and_saves_without_submitting(tmp_path, clock, ser
     assert services.submissions == [] and services.firebase_calls == []
     wfp = tmp_path / "home" / "ai_atlas" / "work_foot_print"
     assert not (wfp / "last_submitted.json").exists()
+
+
+# ------------------------------------------------------------------ agent definition
+
+ROLE = textwrap.dedent('''
+    # coder_agent
+
+    ## Mission
+
+    Implement the Manager's assignment efficiently.
+
+    Own:
+
+    ```text
+    inspect → implement → local tests/build → repair → evidence
+    ```
+
+    ## Completion
+
+    - Never use `TASK COMPLETE`.
+    - Successful implementation ends with **IMPLEMENTATION_COMPLETE**.
+''')
+
+REGISTRY = textwrap.dedent('''
+    # Agent Registry
+
+    | Agent ID | Primary ownership | May implement? |
+    |---|---|---:|
+    | `manager_agent` | orchestration and closure | no |
+    | `coder_agent` | default code/config implementation | **yes** |
+''')
+
+
+def workflow(tmp_path, version="20261119152720", role=ROLE, registry=REGISTRY):
+    root = tmp_path / "workflows"
+    folder = root / "company_acme1" / version / "agents"
+    (folder / "roles").mkdir(parents=True, exist_ok=True)
+    (folder / "roles" / "coder_agent.md").write_text(role)
+    (folder / "registry.md").write_text(registry)
+    return root
+
+
+def coder(tmp_path, cli, **kw):
+    users = [{"user_id": "ai_coder", "role_file": "agents/roles/coder_agent.md", "display_name": "Coder Agent"}]
+    kw.setdefault("workflow_root", str(tmp_path / "workflows"))
+    return make(tmp_path, cli, ai_users=json.dumps(users), agent_id="", company_id="company_acme1",
+                semantizer_target="none", **kw)
+
+
+def cycle(ds):
+    config = ds._resolve_config({})
+    return ds._footprint_cycle(ds._user_config(config, config["ai_users"][0]))
+
+
+def received(tmp_path, user="ai_coder"):
+    return json.loads((tmp_path / "home" / user / "work_foot_print" / "received.json").read_text())["episodes"]
+
+
+def test_an_ai_user_without_chats_gets_a_footprint_from_its_definition(tmp_path, clock, services, cli):
+    workflow(tmp_path)
+    summary = cycle(coder(tmp_path, cli))
+    assert summary["status"] == "generated", summary
+    assert summary["atoms"] == 0 and summary["definition_version"] == "20261119152720"
+    episodes = received(tmp_path)
+    assert len(episodes) == summary["definition_episodes"] == summary["episodes"] == 3
+    texts = [e["summary"] for e in episodes]
+    assert texts[0] == "Primary ownership: default code/config implementation; May implement?: yes"
+    assert texts[1] == ("Implement the Manager's assignment efficiently. Own: "
+                        "inspect → implement → local tests/build → repair → evidence.")
+    assert texts[2] == "Never use TASK COMPLETE. Successful implementation ends with IMPLEMENTATION_COMPLETE."
+    assert [e["primary_workflow"] for e in episodes] == ["", "", "Completion"]
+    assert not any("definition" in json.dumps([e["summary"], e["primary_workflow"], e["atoms"][0]["primary_task"],
+                                               e["atoms"][0]["dense_summary"]]).lower() for e in episodes)
+    now = module._iso(clock.ms)[:19]
+    assert all(e["ts_iso"][:19] == now and e["status"] == "complete" and e["rankable"]
+               and e["work_relevance"] == "work_related" and len(e["atoms"]) == 1 for e in episodes)
+    assert all(len(e["summary"]) + len(e["primary_workflow"]) < 480 for e in episodes)
+    assert len({e["id"] for e in episodes}) == 3 and all(len(e["id"]) <= 80 for e in episodes)
+
+
+def test_definition_is_refreshed_daily_and_when_the_role_changes(tmp_path, clock, services, cli):
+    workflow(tmp_path)
+    ds = coder(tmp_path, cli)
+    assert cycle(ds)["status"] == "generated"
+    assert cycle(ds)["status"] == "not_due"
+    clock.ms += 2 * 60 * MIN
+    assert cycle(ds)["status"] == "not_due"                  # no chat, definition unchanged
+    workflow(tmp_path, version="20261201000000", role=ROLE + "\n## Testing\n\nRun vitest before handing over.\n")
+    summary = cycle(ds)
+    assert summary["status"] == "generated" and summary["definition_version"] == "20261201000000"
+    assert any("vitest" in e["summary"] for e in received(tmp_path))
+    clock.ms += 23 * 60 * MIN
+    assert cycle(ds)["status"] == "not_due"
+    clock.ms += 61 * MIN
+    assert cycle(ds)["status"] == "generated"                # a day later: dated now again
+
+
+def test_chats_and_definition_go_into_one_footprint(tmp_path, clock, services, prompts, cli):
+    busy_backlog(services.devagents)
+    produce_all(tmp_path, cli)                               # atoms for ai_atlas
+    root = workflow(tmp_path)
+    users = [{"user_id": "ai_atlas", "role_file": "agents/roles/coder_agent.md", "display_name": "Atlas"}]
+    ds = make(tmp_path, cli, ai_users=json.dumps(users), company_id="company_acme1", semantizer_target="none",
+              workflow_root=str(root))
+    summary = cycle(ds)
+    assert summary["status"] == "generated" and summary["atoms"] >= 3
+    ids = [e["id"] for e in received(tmp_path, "ai_atlas")]
+    assert sum(i.startswith("ep-definition-") for i in ids) == summary["definition_episodes"] == 3
+    assert len(ids) == summary["episodes"] > 3
+
+
+def test_no_definition_without_a_role_file_a_workflow_or_the_option(tmp_path, clock, services, cli):
+    workflow(tmp_path)
+    assert cycle(coder(tmp_path, cli, include_definition=False))["status"] == "not_due"
+    users = [{"user_id": "ai_claude", "role_file": "", "display_name": "Claude"}]
+    ds = make(tmp_path, cli, ai_users=json.dumps(users), agent_id="", company_id="company_acme1",
+              semantizer_target="none", workflow_root=str(tmp_path / "workflows"))
+    assert cycle(ds)["status"] == "not_due"
+    assert cycle(coder(tmp_path, cli, workflow_root=str(tmp_path / "nowhere")))["status"] == "not_due"
+
+
+@pytest.mark.parametrize("role_file", ["../../secret.md", "/etc/passwd", "agents/roles/coder_agent.txt",
+                                       "agents/roles/missing_agent.md"])
+def test_definition_never_leaves_the_version_folder(tmp_path, role_file):
+    root = workflow(tmp_path)
+    (root / "company_acme1" / "secret.md").write_text("secret")
+    ds = DS(connection={"agent_id": "ai_x", "devagents_home": str(tmp_path)}, config={})
+    config = {"role_file": role_file, "company_id": "company_acme1", "workflow_root": str(root),
+              "devagents_home": str(tmp_path)}
+    assert ds._read_definition(config) is None
+
+
+def test_definition_reads_only_the_newest_version(tmp_path):
+    workflow(tmp_path, version="20261119152720")
+    root = workflow(tmp_path, version="20261201000000", role="# coder_agent\n\n## Mission\n\nShip it.\n")
+    (root / "company_acme1" / ".20261202000000-tmp").mkdir()  # DevAgents' staging folder
+    ds = DS(connection={"agent_id": "ai_x"}, config={})
+    found = ds._read_definition({"role_file": "agents/roles/coder_agent.md", "company_id": "company_acme1",
+                                 "workflow_root": str(root), "devagents_home": str(tmp_path)})
+    assert found["version"] == "20261201000000" and "Ship it." in found["text"]
+    assert found["registry"].startswith("Primary ownership: default code/config implementation")

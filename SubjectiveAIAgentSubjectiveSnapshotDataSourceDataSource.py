@@ -50,6 +50,17 @@ Every WorkAtom is also appended to ``<agent_home>/atoms.jsonl`` in the shape the
 desktop's ``footprint.js`` gives screen atoms. While the stream is idle (caught
 up), at most every ``footprint_interval_minutes``, the node groups the atoms into
 episodes, runs the ``workfootprint`` generator and submits the result.
+
+Agent definition (``include_definition``)
+------------------------------------------
+Each AI user's role file in the company's published workflow, as DevAgents keeps
+it (``<workflow_root>/<company_id>/<version>/<role_file>``, the newest version),
+plus its row of ``agents/registry.md``, becomes one dated "definition" episode
+per section in every WorkFootPrint run. An AI user that has never chatted still
+gets capabilities from what it is defined to do, so it can be compared with
+other users; its chats add to that. The definition is dated at the run, because
+it is in force now, and the run repeats every ``definition_refresh_hours`` or
+when the role file changes. An AI user without a role file has no definition.
 """
 
 from __future__ import annotations
@@ -91,6 +102,11 @@ DEFAULT_ENV_FILE = "/etc/subjective-devagents-fastapi.env"
 DEFAULT_CLIPROXY_MODELS = ("claude-haiku-4-5-20251001", "gpt-5.6-luna", "claude-haiku-5-5")
 DEFAULT_DEVAGENTS_HOME = "/home/subjective/.subjective_chat"
 DEVAGENTS_DB = "language_models.sqlite3"
+WORKFLOW_VERSION_RE = re.compile(r"^\d{8,20}$")
+MAX_DEFINITION_BYTES = 64 * 1024
+DEFINITION_CHUNK_CHARS = 380
+MAX_DEFINITION_EPISODES = 40
+GENERIC_HEADINGS = {"mission", "overview", "summary", "purpose", "role", "notes", "general"}
 
 AGENT_HEADER_RE = re.compile(r"^\s*\[WF:[^\]]*\]\[agent:([^\]]*)\]\s*")
 RUNTIME_LINE_RE = re.compile(r"(?m)^\[RT:[^\n]*\]\n?")
@@ -470,6 +486,30 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                 "required": False,
                 "default": 60,
                 "min": 1,
+            },
+            "include_definition": {
+                "type": "bool",
+                "label": "Include Agent Definition",
+                "required": False,
+                "default": True,
+                "description": "Add each AI user's role file from the published workflow to its WorkFootPrint, "
+                               "so an AI user without chats can still be compared with other users.",
+            },
+            "workflow_root": {
+                "type": "text",
+                "label": "Published Workflow Folder",
+                "required": False,
+                "description": "Where DevAgents keeps the published workflow (<root>/<company>/<version>/). "
+                               "Default: <devagents_home>/workflows.",
+            },
+            "definition_refresh_hours": {
+                "type": "int",
+                "label": "Definition Refresh (hours)",
+                "required": False,
+                "default": 24,
+                "min": 1,
+                "description": "Rebuild the WorkFootPrint this often even without new chats, so the "
+                               "definition stays current in the 24 h and 7 day scopes.",
             },
             "workfootprint_dir": {
                 "type": "text",
@@ -951,6 +991,10 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "footprint_interval_minutes": self._int(value("footprint_interval_minutes"), 60, 1),
             "footprint_timeout_minutes": self._int(value("footprint_timeout_minutes"), 180, 1),
             "episode_gap_minutes": self._int(value("episode_gap_minutes"), 30, 1),
+            "include_definition": self._bool(value("include_definition"), True),
+            "workflow_root": str(value("workflow_root", "") or os.environ.get("SUBJECTIVE_DEVAGENTS_WORKFLOW_ROOT", "")
+                                 or "").strip(),
+            "definition_refresh_hours": self._int(value("definition_refresh_hours"), 24, 1),
             "workfootprint_dir": str(value("workfootprint_dir", "") or os.environ.get("WORKFOOTPRINT_DIR", "")),
             "semantizer_url": str(value("semantizer_url", "") or "https://semantizer.worktwins.com").rstrip("/"),
             "semantizer_auth": str(value("semantizer_auth", "firebase") or "firebase").strip().lower(),
@@ -1019,7 +1063,8 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
 
     @staticmethod
     def _user_config(config: dict, user: dict) -> dict:
-        return {**config, "agent_id": user["user_id"], "agent_ids": user["agent_ids"]}
+        return {**config, "agent_id": user["user_id"], "agent_ids": user["agent_ids"],
+                "role_file": user.get("role_file") or "", "display_name": user.get("display_name") or ""}
 
     def _replay_window(self, request: dict) -> tuple[float, float] | None:
         since = self._parse_time_ms(request.get("replay_since"))
@@ -1770,6 +1815,150 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
             "atoms": atoms,
         }
 
+    # -- agent definition: the AI user's role file in the published workflow
+
+    def _read_definition(self, config: dict) -> dict | None:
+        """The role file of this AI user in the newest published workflow DevAgents keeps, or None.
+
+        Returns {"version", "role_file", "text", "registry", "digest"}. Read-only; a role
+        file outside the version folder, missing from the newest version or empty gives None.
+        """
+        role_file = str(config.get("role_file") or "").strip()
+        company = str(config.get("company_id") or "").strip()
+        if not role_file or not company or SAFE_FILENAME_RE.sub("_", company) != company:
+            return None
+        relative = Path(role_file)
+        if relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() != ".md":
+            return None
+        root = Path(config.get("workflow_root") or Path(config["devagents_home"]) / "workflows").expanduser()
+        try:
+            versions = sorted((d for d in (root / company).iterdir()
+                               if d.is_dir() and WORKFLOW_VERSION_RE.match(d.name)), key=lambda d: d.name)
+        except OSError:
+            return None
+        if not versions:
+            return None
+        folder = versions[-1]  # the role as published now; a role dropped from it has no definition
+        path = folder / relative
+        try:
+            if not path.is_file() or not path.resolve().is_relative_to(folder.resolve()):
+                return None
+            text = path.read_bytes()[:MAX_DEFINITION_BYTES].decode("utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if not text:
+            return None
+        registry = self._registry_row(folder / "agents" / "registry.md", relative.stem)
+        digest = hashlib.sha256(f"{folder.name}\n{role_file}\n{registry}\n{text}".encode()).hexdigest()
+        return {"version": folder.name, "role_file": role_file, "text": text, "registry": registry,
+                "digest": digest}
+
+    @staticmethod
+    def _registry_row(path: Path, agent_id: str) -> str:
+        """The agent's row of the registry table, as "Primary ownership: ...; May implement? ...", or ""."""
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        header: list[str] = []
+        for line in lines:
+            if not line.strip().startswith("|"):
+                header = []
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if not header:
+                header = cells
+                continue
+            if cells and cells[0].strip("`* ") == agent_id:
+                pairs = [f"{h.strip('* ')}: {c.strip('`* ')}" for h, c in zip(header[1:], cells[1:])
+                         if h and c and not set(c) <= set("-: ")]
+                return "; ".join(pairs)
+        return ""
+
+    @staticmethod
+    def _definition_sections(text: str) -> list[tuple[str, str]]:
+        """(heading, plain text) per Markdown section; code fences, tables and rules become plain lines."""
+        sections: list[tuple[str, list[str]]] = [("", [])]
+        in_fence = False
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line.startswith("```") or line.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if not in_fence and re.match(r"^#{1,6}\s", line):
+                sections.append((line.lstrip("#").strip(), []))
+                continue
+            if not line or re.fullmatch(r"[-|:\s*_=]+", line):
+                continue
+            if line.startswith("|"):
+                line = " ".join(c.strip() for c in line.strip("|").split("|") if c.strip())
+            line = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line)
+            line = re.sub(r"`+|\*\*|(?<!\w)__|__(?!\w)", "", line).strip()  # keep snake_case words
+            if line:
+                sections[-1][1].append(line if re.search(r"[.!?:;]$", line) else line + ".")
+        return [(h, " ".join(body)) for h, body in sections if body]
+
+    @classmethod
+    def definition_episodes(cls, definition: dict, now: float) -> list[dict]:
+        """One rankable episode per section chunk of the role file, dated ``now``.
+
+        The text is the role's own words: what the AI user owns and does. Nothing says
+        "definition" to the story model, which would otherwise describe the reading of
+        a role file instead of the work it names. Each chunk stays under the generator's
+        unit size, so nothing is cut off. The title-only first heading (the agent id)
+        adds nothing and is skipped.
+        """
+        stamp = datetime.fromtimestamp(now, timezone.utc)
+        prefix, iso = stamp.strftime("%Y_%m_%d_%H_%M_%S"), stamp.isoformat()
+        chunks: list[tuple[str, str]] = []
+        if definition.get("registry"):
+            chunks.append(("", definition["registry"]))
+        for heading, body in cls._definition_sections(definition["text"]):
+            sentences = re.split(r"(?<=[.!?;:])\s+", body)
+            current = ""
+            for sentence in sentences:
+                sentence = sentence.strip()[:DEFINITION_CHUNK_CHARS]
+                if current and len(current) + 1 + len(sentence) > DEFINITION_CHUNK_CHARS:
+                    chunks.append((heading, current))
+                    current = sentence
+                else:
+                    current = f"{current} {sentence}".strip()
+            if current:
+                chunks.append((heading, current))
+        tag = definition["digest"][:10]
+        episodes = []
+        for index, (heading, chunk) in enumerate(chunks[:MAX_DEFINITION_EPISODES]):
+            topic = heading if heading.lower() not in GENERIC_HEADINGS else ""
+            atom = {
+                "id": f"def-{tag}-{index:02d}",
+                "ts_prefix": prefix,
+                "ts_iso": iso,
+                "work_relevance": "work_related",
+                "rankable": True,
+                "primary_task": topic,
+                "dense_summary": chunk,
+                "workflow_stage": "definition",
+                "user_intent": "",
+                "is_placeholder": False,
+                "is_low_signal": False,
+            }
+            episodes.append({
+                "id": f"ep-definition-{tag}-{index:02d}",
+                "ts_prefix": prefix,
+                "ts_iso": iso,
+                "status": "complete",
+                "rankable": True,
+                "summary": chunk,
+                "primary_workflow": topic,
+                "goal": "",
+                "work_relevance": "work_related",
+                "is_placeholder": False,
+                "evidence_quality": {"num_work_atoms": 1, "coherent_window": True, "source": "agent_definition",
+                                     "workflow_version": definition["version"]},
+                "atoms": [atom],
+            })
+        return episodes
+
     # -- the cycle
 
     def _footprint_cycle(self, config: dict, force: bool = False) -> dict:
@@ -1784,12 +1973,22 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
         atoms = self._load_atoms(config)
         now = time.time()
         new_atoms = len(atoms) - int(state.get("atoms_at_last_run") or 0)
-        due = now - float(state.get("last_run_at") or 0) >= config["footprint_interval_minutes"] * 60
-        if not force and (new_atoms <= 0 or not due):
+        since_last = now - float(state.get("last_run_at") or 0)
+        due = since_last >= config["footprint_interval_minutes"] * 60
+        definition = self._read_definition(config) if config.get("include_definition", True) else None
+        definition_due = bool(definition) and (
+            definition["digest"] != state.get("definition_digest")
+            or since_last >= config.get("definition_refresh_hours", 24) * 3600)
+        if not force and not ((new_atoms > 0 and due) or definition_due):
             return {"status": "not_due", "atoms": len(atoms), "new_atoms": new_atoms}
 
         episodes = [self.episode_for_generator(e) for e in self.group_atoms(atoms, config["episode_gap_minutes"])]
+        definition_episodes = (self.definition_episodes(definition, now)
+                               if definition else [])
+        episodes += [self.episode_for_generator(e) for e in definition_episodes]
         summary: dict[str, Any] = {"atoms": len(atoms), "episodes": len(episodes)}
+        if definition:
+            summary.update(definition_episodes=len(definition_episodes), definition_version=definition["version"])
         if not episodes:
             summary.update(status="no_episodes", message="No usable WorkAtoms yet.")
             return summary
@@ -1821,6 +2020,8 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
         result = next((l for l in lines if l.get("event") == "result"), None)
         error = next((l for l in lines if l.get("event") == "error"), None)
         state.update(last_run_at=now, atoms_at_last_run=len(atoms))
+        if definition:
+            state.update(definition_digest=definition["digest"], definition_version=definition["version"])
         _write_private(state_path, json.dumps(state))
         if result is None:
             summary.update(status="error", error=(error or {}).get("code") or "generator_failed",
