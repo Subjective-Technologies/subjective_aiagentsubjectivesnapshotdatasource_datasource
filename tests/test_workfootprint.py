@@ -342,3 +342,18 @@ def test_workfootprint_package_missing(tmp_path, clock, services, prompts):
     fp = base.make(tmp_path, agent_home_root=str(tmp_path / "home"),
                    workfootprint_dir=str(tmp_path / "nowhere")).run({"action": "footprint"})
     assert "workfootprint" in fp["error"]
+
+
+def test_target_none_generates_and_saves_without_submitting(tmp_path, clock, services, prompts, cli, monkeypatch):
+    # Company servers: the footprint is built with or without a sign-in; a separate
+    # process submits it while a collaborator's session is alive.
+    busy_backlog(services.devagents)
+    produce_all(tmp_path, cli)
+    monkeypatch.delenv("WORKTWINS_AGENT_FIREBASE_REFRESH_TOKEN")
+    fp = make(tmp_path, cli, semantizer_target="none", company_id="company_acme1").run(
+        {"action": "footprint"})["footprint"]
+    assert fp["status"] == "generated", fp
+    assert fp["snapshot_id"] == "snap_1"
+    assert services.submissions == [] and services.firebase_calls == []
+    wfp = tmp_path / "home" / "ai_atlas" / "work_foot_print"
+    assert not (wfp / "last_submitted.json").exists()

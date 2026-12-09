@@ -490,9 +490,10 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                 "label": "Submit As",
                 "required": False,
                 "default": "self",
-                "options": ["self", "company_ai_user"],
+                "options": ["self", "company_ai_user", "none"],
                 "description": "self: /workfootprints/submit as the signed-in user. company_ai_user: "
-                               "/companies/{company_id}/ai-users/{AI user}/workfootprints with a collaborator's token.",
+                               "/companies/{company_id}/ai-users/{AI user}/workfootprints with a collaborator's token. "
+                               "none: generate and save the WorkFootPrint only; another process submits it.",
             },
             "semantizer_url": {
                 "type": "url",
@@ -1826,6 +1827,10 @@ class SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource(SubjectiveDataSour
                            message=(error or {}).get("message", "")[:300])
             return summary
         summary.update(snapshot_id=result.get("snapshot_id"), generator_status=result.get("status"))
+        if config["semantizer_target"] == "none":
+            # Saved under work_foot_print/ (current.json); the caller submits it when it can.
+            summary.update(status="generated")
+            return summary
 
         args = ["submission", "--exclude", ""]
         if config["share_representative_text"]:
